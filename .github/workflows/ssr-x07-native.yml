@@ -79,7 +79,8 @@ jobs:
               t.Run(id,func(t *testing.T) {
                 cap:=&x07Transport{status:status,records:[]x07Record{}}
                 deps:=BaseDeps{Client:mustNewGHClient(t,&http.Client{Transport:cap})}
-                handler:=ActionsRunTrigger(translations.NullTranslationHelper).Handler(deps)
+                tool:=ActionsRunTrigger(translations.NullTranslationHelper)
+                handler:=tool.Handler(deps)
                 req:=createMCPRequest(args)
                 result,err:=handler(ContextWithDeps(context.Background(),deps),&req)
                 h:="OK"; if err!=nil || result==nil {h="ERROR"} else if result.IsError {h="REJECTED"}
