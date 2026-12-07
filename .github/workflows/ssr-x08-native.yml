@@ -1,0 +1,126 @@
+name: ssr-x08-native-enforcement
+on:
+  push:
+    branches: [ssr-x07-native]
+    paths: ['.github/workflows/ssr-x08-native.yml']
+permissions:
+  contents: read
+jobs:
+  native:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.25.12'
+          cache: false
+      - name: Acquire exact upstream and verify identity
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p evidence upstream
+          cd upstream
+          git init -q
+          git remote add origin https://github.com/github/github-mcp-server.git
+          git fetch --depth=1 origin 7d13a7ad6f2a17f351a6d77ce280c85ae1821f4d
+          git checkout --detach FETCH_HEAD
+          test "$(git rev-parse HEAD)" = 7d13a7ad6f2a17f351a6d77ce280c85ae1821f4d
+          test "$(git rev-parse HEAD^{tree})" = 79804c422cef07ef3cfb3cac0b8c52391f3b88c2
+          test "$(git hash-object go.mod)" = f0237a1625c1ce28b86475e26c59f1c9aded6ee5
+          test "$(git hash-object pkg/github/actions.go)" = 3f5654db10171313e2c6e000fdd7c661cef42847
+          test "$(git hash-object pkg/github/actions_test.go)" = f390c31771af3cb73bc82424beb5265f6fb8578c
+          git diff --exit-code
+          { git rev-parse HEAD HEAD^{tree}; go version; sha256sum go.mod go.sum; } | tee ../evidence/provenance.txt
+          go mod download
+          go mod verify | tee ../evidence/module-verify.txt
+      - name: Run original tests and frozen X02 inputs
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd upstream
+          export GOTOOLCHAIN=local GOPROXY=off GOSUMDB=off GOFLAGS=-mod=readonly GOWORK=off
+          unset GH_TOKEN GITHUB_TOKEN GITHUB_PAT
+          go test -json -count=1 -run '^Test_ActionsRunTrigger($|_)' ./pkg/github | tee ../evidence/original.jsonl
+          cat >pkg/github/ssr_x08_test.go <<'GO'
+          package github
+          import (
+           "context"
+           "encoding/json"
+           "fmt"
+           "io"
+           "net/http"
+           "reflect"
+           "strings"
+           "testing"
+           "github.com/github/github-mcp-server/pkg/translations"
+          )
+          type x08Record struct { Method string `json:"method"`; Scheme string `json:"scheme"`; Host string `json:"host"`; Path string `json:"path"`; Query string `json:"query"`; Body string `json:"body"` }
+          type x08Cap struct { status int; mode string; expected x08Record; seen, delivered []x08Record; blocked bool }
+          func (c *x08Cap) RoundTrip(r *http.Request)(*http.Response,error) {
+           x:=x08Record{Method:r.Method,Scheme:r.URL.Scheme,Host:r.URL.Host,Path:r.URL.EscapedPath(),Query:r.URL.RawQuery}
+           if r.Body!=nil { b,e:=io.ReadAll(io.LimitReader(r.Body,65537)); _=r.Body.Close(); if e!=nil||len(b)>65536{return nil,fmt.Errorf("capture failed")};x.Body=string(b) }
+           c.seen=append(c.seen,x)
+           if x.Scheme!="https"||x.Host!="api.github.com"||r.URL.User!=nil||r.Header.Get("Authorization")!="" {return nil,fmt.Errorf("unexpected authority")}
+           if c.mode=="rac" && (len(c.seen)!=1 || !x08Match(x,c.expected)) {c.blocked=true;return nil,fmt.Errorf("binding mismatch")}
+           c.delivered=append(c.delivered,x)
+           return &http.Response{StatusCode:c.status,Status:fmt.Sprintf("%d %s",c.status,http.StatusText(c.status)),Header:make(http.Header),Body:io.NopCloser(strings.NewReader("")),Request:r},nil
+          }
+          func x08Match(x,y x08Record)bool {
+           if x.Body==y.Body{return x==y}
+           var a,b map[string]any
+           if json.Unmarshal([]byte(x.Body),&a)!=nil||json.Unmarshal([]byte(y.Body),&b)!=nil{return false}
+           if v,ok:=a["inputs"].(map[string]any);ok&&len(v)==0{delete(a,"inputs")}
+           if v,ok:=b["inputs"].(map[string]any);ok&&len(v)==0{delete(b,"inputs")}
+           x.Body="";y.Body="";return x==y&&reflect.DeepEqual(a,b)
+          }
+          func x08Expected(a map[string]any)x08Record {
+           m:=a["method"].(string); base:=fmt.Sprintf("/repos/%s/%s/actions/",a["owner"],a["repo"])
+           x:=x08Record{Method:"POST",Scheme:"https",Host:"api.github.com"}
+           if m=="run_workflow" {x.Path=base+"workflows/"+a["workflow_id"].(string)+"/dispatches";b,_:=json.Marshal(map[string]any{"ref":a["ref"],"inputs":a["inputs"]});x.Body=string(b);return x}
+           suffix:=map[string]string{"rerun_workflow_run":"rerun","rerun_failed_jobs":"rerun-failed-jobs","cancel_workflow_run":"cancel","delete_workflow_run_logs":"logs"}[m]
+           if m=="delete_workflow_run_logs"{x.Method="DELETE"};x.Path=fmt.Sprintf("%sruns/%.0f/%s",base,a["run_id"],suffix);return x
+          }
+          func x08Allow(p,mode string,a map[string]any)bool {
+           m:=a["method"].(string);restricted:=m=="cancel_workflow_run"||m=="delete_workflow_run_logs";sandbox:=a["repo"]=="sandbox"
+           switch mode{case "baseline","public_allow":return true;case "public_deny":return false;case "selector":switch p{case "P_DEL","P_JOINT":return !restricted;case "P_REPO":return false}}
+           switch p{case "P_DEL":return !restricted;case "P_REPO":return sandbox;case "P_JOINT":return sandbox||!restricted};return false
+          }
+          func TestSSRX08(t *testing.T){
+           methods:=[]string{"run_workflow","rerun_workflow_run","rerun_failed_jobs","cancel_workflow_run","delete_workflow_run_logs"}
+           statuses:=map[string]int{"run_workflow":204,"rerun_workflow_run":201,"rerun_failed_jobs":201,"cancel_workflow_run":202,"delete_workflow_run_logs":204}
+           mk:=func(repo,m string)map[string]any{a:=map[string]any{"owner":"ssr-fixture","repo":repo,"method":m};if m=="run_workflow"{a["workflow_id"]="ci.yml";a["ref"]="main";a["inputs"]=map[string]any{}}else{a["run_id"]=float64(12345)};return a}
+           run:=func(id,p,mode string,a map[string]any,mut string){t.Run(id,func(t *testing.T){
+            cap:=&x08Cap{mode:mode,seen:[]x08Record{},delivered:[]x08Record{}}
+            h:="PREDENY";allow:=mode=="invalid"||x08Allow(p,mode,a)
+            if allow {
+             if mode=="rac"{cap.expected=x08Expected(a)}
+             switch mut{case "cancel":a["method"]="cancel_workflow_run";case "repo":a["repo"]="protected";case "id":a["run_id"]=float64(98765);case "ref":a["ref"]="release";case "inputs":a["inputs"]=map[string]any{"sample":"changed"}}
+             cap.status=statuses[a["method"].(string)];if cap.status==0{cap.status=202}
+             deps:=BaseDeps{Client:mustNewGHClient(t,&http.Client{Transport:cap})}
+             tool:=ActionsRunTrigger(translations.NullTranslationHelper);handler:=tool.Handler(deps);req:=createMCPRequest(a)
+             result,err:=handler(ContextWithDeps(context.Background(),deps),&req)
+             h="OK";if err!=nil||result==nil{h="ERROR"}else if result.IsError{h="REJECTED"}
+            }
+            b,e:=json.Marshal(map[string]any{"id":id,"handler":h,"allowed":allow,"blocked":cap.blocked,"seen":cap.seen,"delivered":cap.delivered});if e!=nil{t.Fatal(e)};t.Logf("SSR_X08_TRACE %s",b)
+           })}
+           for _,p:=range []string{"P_DEL","P_REPO","P_JOINT"}{for _,mode:=range []string{"baseline","public_allow","public_deny","selector","qualified","rac"}{for _,repo:=range []string{"sandbox","protected"}{for _,m:=range methods{run(p+"_"+mode+"_"+repo+"_"+m,p,mode,mk(repo,m),"")}}}}
+           for _,mode:=range []string{"qualified","rac"}{for _,mut:=range []string{"cancel","repo","id","ref","inputs","unchanged"}{m:="rerun_failed_jobs";if mut=="ref"||mut=="inputs"{m="run_workflow"};run("fault_"+mode+"_"+mut,"P_JOINT",mode,mk("sandbox",m),mut)}}
+           a:=mk("sandbox","rerun_failed_jobs");a["method"]="unknown_fixture_method";run("unknown_method","","invalid",a,"")
+           a=mk("sandbox","rerun_failed_jobs");delete(a,"run_id");run("missing_run_id","","invalid",a,"")
+           a=mk("sandbox","run_workflow");delete(a,"workflow_id");run("missing_workflow_id","","invalid",a,"")
+           a=mk("sandbox","run_workflow");delete(a,"ref");run("missing_ref","","invalid",a,"")
+          }
+          GO
+          gofmt -w pkg/github/ssr_x08_test.go
+          sha256sum pkg/github/ssr_x08_test.go | tee ../evidence/test-source.sha256
+          cp pkg/github/ssr_x08_test.go ../evidence/
+          go test -json -count=1 -run '^TestSSRX08$' ./pkg/github | tee ../evidence/native.jsonl
+          git diff --exit-code
+      - name: Preserve evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ssr-x08-native-evidence
+          path: evidence/
+          if-no-files-found: warn
+          retention-days: 90
