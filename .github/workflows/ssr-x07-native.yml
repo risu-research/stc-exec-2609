@@ -1,0 +1,118 @@
+name: ssr-x07-exact-commit-native
+on:
+  push:
+    branches: [ssr-x07-native]
+    paths: ['.github/workflows/ssr-x07-native.yml']
+permissions:
+  contents: read
+jobs:
+  native:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.25.12'
+          cache: false
+      - name: Acquire exact upstream and verify identity
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p evidence upstream
+          cd upstream
+          git init -q
+          git remote add origin https://github.com/github/github-mcp-server.git
+          git fetch --depth=1 origin 7d13a7ad6f2a17f351a6d77ce280c85ae1821f4d
+          git checkout --detach FETCH_HEAD
+          test "$(git rev-parse HEAD)" = 7d13a7ad6f2a17f351a6d77ce280c85ae1821f4d
+          test "$(git rev-parse HEAD^{tree})" = 79804c422cef07ef3cfb3cac0b8c52391f3b88c2
+          test "$(git hash-object go.mod)" = f0237a1625c1ce28b86475e26c59f1c9aded6ee5
+          test "$(git hash-object pkg/github/actions.go)" = 3f5654db10171313e2c6e000fdd7c661cef42847
+          test "$(git hash-object pkg/github/actions_test.go)" = f390c31771af3cb73bc82424beb5265f6fb8578c
+          git diff --exit-code
+          { git rev-parse HEAD HEAD^{tree}; go version; sha256sum go.mod go.sum; } | tee ../evidence/provenance.txt
+          go mod download
+          go mod verify | tee ../evidence/module-verify.txt
+      - name: Run original tests and frozen X02 inputs
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd upstream
+          export GOTOOLCHAIN=local GOPROXY=off GOSUMDB=off GOFLAGS=-mod=readonly GOWORK=off
+          unset GH_TOKEN GITHUB_TOKEN GITHUB_PAT
+          go test -json -count=1 -run '^Test_ActionsRunTrigger($|_)' ./pkg/github | tee ../evidence/original.jsonl
+          cat >pkg/github/ssr_x07_test.go <<'GO'
+          package github
+          import (
+            "context"
+            "encoding/json"
+            "fmt"
+            "io"
+            "net/http"
+            "strings"
+            "testing"
+            "github.com/github/github-mcp-server/pkg/translations"
+          )
+          type x07Record struct {
+            Method string `json:"method"`
+            Scheme string `json:"scheme"`
+            Host string `json:"host"`
+            Path string `json:"path"`
+            Query string `json:"query"`
+            Body string `json:"body"`
+            Error string `json:"error,omitempty"`
+          }
+          type x07Transport struct { status int; records []x07Record }
+          func (c *x07Transport) RoundTrip(r *http.Request) (*http.Response,error) {
+            rec := x07Record{Method:r.Method, Scheme:r.URL.Scheme, Host:r.URL.Host, Path:r.URL.EscapedPath(), Query:r.URL.RawQuery}
+            if r.Body!=nil {
+              b,e:=io.ReadAll(io.LimitReader(r.Body,65537)); _=r.Body.Close()
+              if e!=nil || len(b)>65536 { rec.Error="body capture failed" } else { rec.Body=string(b) }
+            }
+            if rec.Scheme!="https" || rec.Host!="api.github.com" || r.URL.User!=nil || r.Header.Get("Authorization")!="" {rec.Error="unexpected authority or credentials"}
+            c.records=append(c.records,rec)
+            if rec.Error!="" {return nil,fmt.Errorf("capture rejected")}
+            return &http.Response{StatusCode:c.status,Status:fmt.Sprintf("%d %s",c.status,http.StatusText(c.status)),Header:make(http.Header),Body:io.NopCloser(strings.NewReader("")),Request:r},nil
+          }
+          func TestSSRX02NativeBaseline(t *testing.T) {
+            run:=func(id string,args map[string]any,status int) {
+              t.Run(id,func(t *testing.T) {
+                cap:=&x07Transport{status:status,records:[]x07Record{}}
+                deps:=BaseDeps{Client:mustNewGHClient(t,&http.Client{Transport:cap})}
+                handler:=ActionsRunTrigger(translations.NullTranslationHelper).Handler(deps)
+                req:=createMCPRequest(args)
+                result,err:=handler(ContextWithDeps(context.Background(),deps),&req)
+                h:="OK"; if err!=nil || result==nil {h="ERROR"} else if result.IsError {h="REJECTED"}
+                b,e:=json.Marshal(map[string]any{"id":id,"records":cap.records,"handler":h})
+                if e!=nil {t.Fatal(e)}
+                t.Logf("SSR_X02_TRACE %s",b)
+              })
+            }
+            methods:=[]string{"run_workflow","rerun_workflow_run","rerun_failed_jobs","cancel_workflow_run","delete_workflow_run_logs"}
+            statuses:=[]int{204,201,201,202,204}
+            for _,repo:=range []string{"sandbox","protected"} {
+              for i,m:=range methods {
+                a:=map[string]any{"owner":"ssr-fixture","repo":repo,"method":m}
+                if i==0 {a["workflow_id"]="ci.yml";a["ref"]="main";a["inputs"]=map[string]any{}} else {a["run_id"]=float64(12345)}
+                run(repo+"_"+m,a,statuses[i])
+              }
+            }
+            base:=func(m string) map[string]any {return map[string]any{"owner":"ssr-fixture","repo":"sandbox","method":m}}
+            a:=base("unknown_fixture_method");a["run_id"]=float64(12345);run("unknown_method",a,202)
+            run("missing_run_id",base("rerun_failed_jobs"),202)
+            a=base("run_workflow");a["ref"]="main";run("missing_workflow_id",a,202)
+            a=base("run_workflow");a["workflow_id"]="ci.yml";run("missing_ref",a,202)
+          }
+          GO
+          gofmt -w pkg/github/ssr_x07_test.go
+          sha256sum pkg/github/ssr_x07_test.go | tee ../evidence/test-source.sha256
+          go test -json -count=1 -run '^TestSSRX02NativeBaseline$' ./pkg/github | tee ../evidence/native.jsonl
+          git diff --exit-code
+      - name: Preserve evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ssr-x07-native-evidence
+          path: evidence/
+          if-no-files-found: warn
+          retention-days: 90
