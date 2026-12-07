@@ -1,0 +1,112 @@
+name: ssr-x11-declarative-transfer
+on:
+  push:
+    branches: [ssr-x07-native]
+    paths: ['.github/workflows/ssr-x11-native.yml']
+permissions:
+  contents: read
+jobs:
+  native:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.25.12'
+          cache: false
+      - name: Acquire exact upstream and verify identity
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p evidence upstream
+          cd upstream
+          git init -q
+          git remote add origin https://github.com/github/github-mcp-server.git
+          git fetch --depth=1 origin 7d13a7ad6f2a17f351a6d77ce280c85ae1821f4d
+          git checkout --detach FETCH_HEAD
+          test "$(git rev-parse HEAD)" = 7d13a7ad6f2a17f351a6d77ce280c85ae1821f4d
+          test "$(git rev-parse HEAD^{tree})" = 79804c422cef07ef3cfb3cac0b8c52391f3b88c2
+          test "$(git hash-object go.mod)" = f0237a1625c1ce28b86475e26c59f1c9aded6ee5
+          test "$(git hash-object pkg/github/actions.go)" = 3f5654db10171313e2c6e000fdd7c661cef42847
+          test "$(git hash-object pkg/github/actions_test.go)" = f390c31771af3cb73bc82424beb5265f6fb8578c
+          test "$(git hash-object pkg/github/labels.go)" = 4be66a7c7dd144b4ea88eec6d9bd354901a34b6b
+          test "$(git hash-object pkg/inventory/server_tool.go)" != ""
+          test "$(git hash-object pkg/github/issue_dependencies.go)" = dc78c9eccce5257e654afa662748557197a89e72
+          git diff --exit-code
+          { git rev-parse HEAD HEAD^{tree}; go version; sha256sum go.mod go.sum; } | tee ../evidence/provenance.txt
+          go mod download
+          go mod verify | tee ../evidence/module-verify.txt
+      - name: Run original tests and X11 transfer cases
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd upstream
+          export GOTOOLCHAIN=local GOPROXY=off GOSUMDB=off GOFLAGS=-mod=readonly GOWORK=off
+          unset GH_TOKEN GITHUB_TOKEN GITHUB_PAT
+          go test -json -count=1 -run '^Test_ActionsRunTrigger($|_)' ./pkg/github | tee ../evidence/original.jsonl
+          cat >pkg/github/ssr_x11_test.go <<'GO'
+          package github
+          import (
+           "context"
+           "encoding/json"
+           "fmt"
+           "io"
+           "net/http"
+           "strconv"
+           "strings"
+           "testing"
+           "time"
+           "github.com/github/github-mcp-server/pkg/translations"
+           "github.com/modelcontextprotocol/go-sdk/mcp"
+          )
+          type x11Record struct { Method string `json:"method"`; Path string `json:"path"`; Body string `json:"body"`; Response string `json:"response"`; Status int `json:"status"` }
+          type x11Cap struct{ ID int64; Records []x11Record }
+          func (c *x11Cap) RoundTrip(r *http.Request)(*http.Response,error){
+           if r.URL.Scheme!="https"||r.URL.Host!="api.github.com"||r.URL.User!=nil||r.URL.RawQuery!=""||r.Header.Get("Authorization")!=""{return nil,fmt.Errorf("unexpected destination")}
+           z:=x11Record{Method:r.Method,Path:r.URL.EscapedPath(),Status:200}
+           if r.Body!=nil{b,e:=io.ReadAll(io.LimitReader(r.Body,65537));_=r.Body.Close();if e!=nil||len(b)>65536{return nil,fmt.Errorf("capture failed")};z.Body=string(b)}
+           parts:=strings.Split(r.URL.Path,"/");n:=0
+           if len(parts)>=6{n,_=strconv.Atoi(parts[5])}
+           if r.Method=="GET"{z.Response=fmt.Sprintf("{\"id\":%d,\"number\":%d,\"title\":\"fixture\",\"state\":\"open\"}",c.ID,n)}else{
+            if r.Method=="POST"{z.Status=201}
+            z.Response=fmt.Sprintf("{\"id\":77,\"number\":%d,\"title\":\"fixture\",\"state\":\"open\"}",n)
+           }
+           c.Records=append(c.Records,z);h:=make(http.Header);h.Set("Content-Type","application/json")
+           return &http.Response{StatusCode:z.Status,Status:fmt.Sprintf("%d %s",z.Status,http.StatusText(z.Status)),Header:h,Body:io.NopCloser(strings.NewReader(z.Response)),Request:r},nil
+          }
+          func TestSSRX11(t *testing.T){
+           run:=func(id string,a map[string]any,n int64){t.Run(id,func(t *testing.T){
+            ctx,cancel:=context.WithTimeout(context.Background(),10*time.Second);defer cancel()
+            cap:=&x11Cap{ID:n,Records:[]x11Record{}}
+            deps:=BaseDeps{Client:mustNewGHClient(t,&http.Client{Transport:cap})}
+            srv:=mcp.NewServer(&mcp.Implementation{Name:"ssr-x11-fixture",Version:"1"},nil)
+            tool:=IssueDependencyWrite(translations.NullTranslationHelper)
+            handler:=tool.Handler(deps)
+            srv.AddTool(&tool.Tool,func(c context.Context,r *mcp.CallToolRequest)(*mcp.CallToolResult,error){return handler(ContextWithDeps(c,deps),r)})
+            ct,st:=mcp.NewInMemoryTransports();ss,e:=srv.Connect(ctx,st,nil);if e!=nil{t.Fatal(e)};defer ss.Close()
+            cl:=mcp.NewClient(&mcp.Implementation{Name:"ssr-x11-client",Version:"1"},nil);cs,e:=cl.Connect(ctx,ct,nil);if e!=nil{t.Fatal(e)};defer cs.Close()
+            list,e:=cs.ListTools(ctx,nil);if e!=nil{t.Fatal(e)};if len(list.Tools)!=1||list.Tools[0].Name!="issue_dependency_write"{t.Fatal("tool list mismatch")}
+            result,e:=cs.CallTool(ctx,&mcp.CallToolParams{Name:"issue_dependency_write",Arguments:a})
+            h:="OK";if e!=nil||result==nil{h="ERROR"}else if result.IsError{h="REJECTED"}
+            b,e:=json.Marshal(map[string]any{"id":id,"args":a,"fixture_id":n,"handler":h,"records":cap.Records,"listed":len(list.Tools)});if e!=nil{t.Fatal(e)};t.Logf("SSR_X11_TRACE %s",b)
+           })}
+           mk:=func(m,d,c string)map[string]any{a:=map[string]any{"method":m,"type":d,"owner":"ssr-fixture","repo":"sandbox","issue_number":17,"related_issue_number":42};if c=="cross"{a["related_owner"]="ssr-other";a["related_repo"]="protected"};return a}
+           for _,m:=range []string{"add","remove"}{for _,d:=range []string{"blocked_by","blocking"}{for _,c:=range []string{"same","cross"}{for i,n:=range []int64{129845,9007199254740993}{run(fmt.Sprintf("%s_%s_%s_%d",m,d,c,i),mk(m,d,c),n)}}}}
+           a:=mk("unknown","blocked_by","same");run("invalid_method",a,129845)
+           a=mk("add","unknown","same");run("invalid_direction",a,129845)
+           a=mk("add","blocked_by","same");a["related_issue_number"]=17;run("invalid_self",a,129845)
+          }
+          GO
+          gofmt -w pkg/github/ssr_x11_test.go
+          sha256sum pkg/github/ssr_x11_test.go | tee ../evidence/test-source.sha256
+          cp pkg/github/ssr_x11_test.go ../evidence/
+          go test -json -count=1 -run '^TestSSRX11$' ./pkg/github | tee ../evidence/native.jsonl
+          git diff --exit-code
+      - name: Preserve evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ssr-x11-native-evidence
+          path: evidence/
+          if-no-files-found: warn
+          retention-days: 90
